@@ -4,9 +4,9 @@ Create a git worktree under `<repo-root>/.claude/worktrees/<name>` — and, opti
 launch [Claude Code](https://claude.com/claude-code) or
 [Codex](https://developers.openai.com/codex/cli) in it.
 
-A single dependency-free bash script. It works from anywhere inside a repository,
-including from another worktree: the path is always resolved against the **main**
-repository root, so nested worktree trees never appear.
+A single dependency-free Bash script. It resolves paths against the **main**
+checkout, even when you run it inside another worktree. If it cannot identify
+that checkout, it stops before creating a directory or branch.
 
 The default layout (`.claude/worktrees/`) is the one Claude Code uses itself, so
 `claude --worktree <name>` reuses the worktree created here instead of creating a
@@ -24,6 +24,8 @@ mv cworktree ~/.local/bin/    # anywhere on your $PATH
 ```
 
 Requires `bash` (3.2+, so the stock macOS bash is fine) and `git` 2.9 or newer.
+Deleting a worktree by name (`-D <name>`) uses
+[`git worktree remove`](https://git-scm.com/docs/git-worktree/2.17.0), available in Git 2.17 and later.
 
 ### Shell integration (optional, needed for `--cd`)
 
@@ -87,9 +89,18 @@ alongside. Either spelling addresses the same worktree afterwards, so
 `--cd feat/xy/login` and `--cd feat+xy+login` (the name `--list` prints) both
 work.
 
-The worktree path is the only thing printed on stdout (everything else goes to
-stderr), so it composes: `cd "$(cworktree scratch)"`, or `cworktree scratch -p`
-to get the path without creating anything.
+Creation prints the worktree path on stdout and Git progress on stderr.
+Use `cd "$(cworktree scratch)"` to create and enter a worktree, or
+`cworktree scratch -p` to get the path without creating anything.
+
+With `git init --separate-git-dir`, run cworktree from the main checkout or
+a worktree inside it. Git can report a directory that only holds metadata
+as the main checkout.
+
+From an external worktree, cworktree verifies `core.worktree` if set. Otherwise,
+it accepts the parent of a shared `.git` directory only when at least one
+tracked file exists there. With no tracked files on disk, run from the main
+checkout or a registered worktree under the configured base directory.
 
 The base directory is added to `.git/info/exclude` (not `.gitignore`, so nothing
 in your repository changes) unless git already ignores it, or `--no-exclude` is
@@ -154,6 +165,10 @@ exit either. Starting the session in the directory is also what lets
 `codex resume` find it again, since its picker filters by the directory a
 session ran in. `-c` and `-x` are mutually exclusive: one terminal, one session.
 
+Git overrides such as `GIT_DIR` can select the starting repository. cworktree
+ignores `GIT_INDEX_FILE` so each checkout and its agent use that checkout's
+own index. The shell wrapper leaves the parent shell's environment variables intact.
+
 An effort level is the one thing translated rather than passed through, because
 codex takes it as a config override instead of a flag — the five level names
 are the same on both sides:
@@ -172,8 +187,8 @@ you pass yourself comes later on the command line — including your own
 
 Extra arguments come from, in order of precedence:
 
-1. **`-c '<args>'`** (or **`-x '<args>'`**) — a single string, parsed like a
-   shell command line, so quoting works:
+1. **`-c '<args>'`** (or **`-x '<args>'`**) takes a single string of arguments.
+   Use quotes to keep spaces inside one argument, as in
    `cworktree fix-login -c '--chrome -p "look at the tests"'`. The string is
    only recognised as agent arguments when it starts with `-` and is not a
    cworktree option; for anything else write `--claude='<args>'` or
@@ -184,7 +199,18 @@ Extra arguments come from, in order of precedence:
 3. **After `--`** — everything left is joined with spaces into *one* argument and
    appended last, which is what `claude` and `codex` both take as their
    `[prompt]`: `cworktree fix-login -- look at the failing tests`. Since it is a
-   single argument, put agent *flags* in `-c '<args>'` rather than after `--`.
+   single argument, put agent *flags* in `-c '<args>'`. The prompt is literal,
+   including any quotes, newlines or dollar signs.
+
+The same parsing rules apply to explicit arguments and environment defaults.
+
+- Group words with single or double quotes, or escape spaces with a backslash.
+  Empty quotes pass an empty argument. Wildcards stay literal.
+- Reference exported variables with `$PROFILE` or `${PROFILE}`. Each value
+  stays in one argument, even if it contains spaces. Single quotes prevent
+  expansion.
+- Unset variables, unmatched quotes, command substitutions and unquoted
+  shell operators cause an error before creation, including during `--dry-run`.
 
 ```sh
 # ~/.bashrc or ~/.zshrc
@@ -246,6 +272,12 @@ cworktree -D a b c                     # ... the same list
 cworktree -D a b c -f                  # ... even the dirty ones
 cworktree -D a b c -n                  # show what that would do
 ```
+
+## Tests
+
+Run `bash tests/cli.sh` from the repository root. The suite creates temporary
+Git repositories and uses local stand-ins for Claude Code and Codex. Install
+Zsh to include its shell integration tests.
 
 ## License
 

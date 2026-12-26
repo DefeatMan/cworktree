@@ -3,20 +3,28 @@
 # cworktree — create a git worktree under <repo-root>/.claude/worktrees/<name>
 #                   and optionally launch Claude Code or Codex in it.
 #
-# Works from anywhere inside a git repository (including from another worktree);
-# worktrees are always created relative to the *main* repository root.
+# Resolve worktrees relative to the main checkout. Stop if an external
+# worktree does not provide enough information to identify that checkout.
 #
 # SPDX-License-Identifier: MIT
 # Copyright (c) 2026 kxwild
 
 set -euo pipefail
 
+# Capture exported values before parser variables such as NAME or AGENT can
+# shadow them. Most invocations need no variable expansion.
+if [[ $*${CWORKTREE_CLAUDE_ARGS-}${CWORKTREE_CODEX_ARGS-} == *'$'* ]]; then
+	{
+		ARG_ENV=()
+		while IFS= read -r -d '' entry; do ARG_ENV+=("$entry"); done
+	} < <(env -0)
+fi
+
 PROG=${0##*/}
 CLAUDE_BASE_DIR=.claude/worktrees
 DEFAULT_BASE_DIR=${CWORKTREE_DIR:-$CLAUDE_BASE_DIR}
 CLAUDE_NAME_MAX=64
 CODEX_EFFORT_KEY=model_reasoning_effort
-LAUNCH_MARKER=__cworktree_launch__
 
 if [ -t 2 ]; then
 	C_RED=$'\033[31m'; C_YEL=$'\033[33m'; C_GRN=$'\033[32m'; C_DIM=$'\033[2m'; C_OFF=$'\033[0m'
@@ -78,7 +86,8 @@ Agent session:
                         Claude Code from deleting it on a clean exit,
                         which is what an unnamed --worktree session does
                         by default. [args] is one string of extra claude
-                        arguments, parsed like a shell command line, e.g.
+                        arguments. Quotes, escapes, \$VAR and \${VAR} work
+                        without running shell commands. For example,
                           -c '--chrome --dangerously-skip-permissions'
                         It is only taken as such when it starts with '-'
                         and is not a $PROG option; otherwise write
@@ -178,16 +187,61 @@ check_name() {
 	done
 }
 
-# Bash expands agent flags in the caller's dynamic scope. Keep parser scratch
-# variables out of this call chain so references like "$agent" see the environment.
+# Never evaluate the contents of a variable as more argument syntax.
+argument_value() {
+	local pair
+	for pair in ${ARG_ENV[@]+"${ARG_ENV[@]}"}; do
+		[[ $pair == "$1="* ]] || continue
+		printf -v "$2" '%s' "${pair#*=}"
+		return
+	done
+	return 1
+}
+
+# Split only on unquoted whitespace. An empty quoted string is still a word.
 split_agent_args() {
-	local -a SPLIT_ARGS=()
-	local rc=0
-	set -f
-	eval "SPLIT_ARGS=($1)" 2>/dev/null || rc=$?
-	set +f
-	(( rc == 0 )) || return "$rc"
-	(( ${#SPLIT_ARGS[@]} == 0 )) || LAUNCH_ARGS+=("${SPLIT_ARGS[@]}")
+	local LC_ALL=C text=$1 quote='' word='' started=0 i ch rest
+	local length=${#text}
+	local simple='^([a-zA-Z_][a-zA-Z_0-9]*)' braced='^\{([a-zA-Z_][a-zA-Z_0-9]*)\}'
+	for (( i=0; i<length; i++ )); do
+		ch=${text:i:1}
+		if [[ $ch == "$quote" ]]; then
+			quote=''
+			continue
+		elif [[ $quote == "'" ]]; then
+			word+=$ch
+			continue
+		fi
+		case $ch in
+			' '|$'\t'|$'\n')
+				if [[ -z $quote ]]; then
+					(( ! started )) || LAUNCH_ARGS+=("$word")
+					word='' started=0
+					continue
+				fi ;;
+			\'|\")
+				if [[ -z $quote ]]; then quote=$ch; started=1; continue; fi ;;
+			\\)
+				i=$((i + 1))
+				(( i < length )) || return 1
+				ch=${text:i:1}
+				[[ $ch != $'\n' ]] || continue
+				if [[ $quote == '"' ]]; then
+					case $ch in \\|\"|\$|\`) ;; *) word+="\\" ;; esac
+				fi ;;
+			'$')
+				rest=${text:i+1}
+				[[ $rest =~ $braced || $rest =~ $simple ]] || return 1
+				i=$((i + ${#BASH_REMATCH[0]}))
+				argument_value "${BASH_REMATCH[1]}" ch || return 1 ;;
+			'`') return 1 ;;
+			';'|'|'|'&'|'<'|'>'|'('|')') [[ -n $quote ]] || return 1 ;;
+		esac
+		word+=$ch
+		started=1
+	done
+	[[ -z $quote ]] || return 1
+	(( ! started )) || LAUNCH_ARGS+=("$word")
 }
 
 add_agent_args() {
@@ -352,21 +406,101 @@ parse_args() {
 
 # Repository and paths
 
+is_main_checkout() {
+	[[ $1/.git -ef $COMMON_DIR || ( -f $1/.git &&
+		$(git rev-parse --resolve-git-dir "$1/.git" 2>/dev/null) -ef $COMMON_DIR ) ]]
+}
+
+has_tracked_file() {
+	local path
+	while IFS= read -r -d '' path; do
+		[[ -f $1/$path || -L $1/$path ]] && return 0
+	done < <(git -C "$1" --git-dir="$COMMON_DIR" --work-tree="$1" ls-files -z)
+	return 1
+}
+
+# Inspect a checkout without carrying its Git settings into the next command.
+checkout_git() (
+	unset GIT_DIR GIT_COMMON_DIR GIT_WORK_TREE
+	exec git --no-pager -C "$@"
+)
+
+checkout_at() { checkout_git "$1" rev-parse --show-toplevel 2>/dev/null; }
+
+infer_checkout_root() {
+	local top=$1 parent
+	# A .git file points back to separate metadata. A directory named .git
+	# alone cannot tell us whether its parent is a checkout or just storage.
+	if [[ -n $top ]] && parent=$(checkout_at "$top/..") &&
+		[[ -f $parent/.git ]] && is_main_checkout "$parent"; then
+		REPO_ROOT=$parent
+		return
+	fi
+	[[ $COMMON_DIR == */.git ]] || return 1
+	REPO_ROOT=${COMMON_DIR%/.git}
+	# A managed worktree identifies its base even in an empty repository.
+	if [[ $top == "$REPO_ROOT/$BASE_DIR/"?* || $top == "$REPO_ROOT/$CLAUDE_BASE_DIR/"?* ]] &&
+		has_record "worktree $top"; then
+		return 0
+	fi
+	# GIT_DIR may select a repository from outside any checkout.
+	if [[ -z $top && -d $REPO_ROOT/$BASE_DIR ]] && read_worktrees &&
+		[[ $WORKTREES == *$'\n'"worktree $REPO_ROOT/$BASE_DIR/"* ]]; then
+		return 0
+	fi
+	has_tracked_file "$REPO_ROOT"
+}
+
+main_checkout() {
+	local git_dir=$1 top
+	# Git knows the main checkout directly unless GIT_DIR overrides discovery.
+	if [[ $git_dir -ef $COMMON_DIR && ( -z ${GIT_DIR-} || -n ${GIT_WORK_TREE-} ) ]]; then
+		REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+		[[ -n ${GIT_WORK_TREE-} && ! -e $REPO_ROOT/.git ]] || is_main_checkout "$REPO_ROOT"
+		return $?
+	fi
+	# Honor the main checkout's configuration before inferring any paths.
+	if git --git-dir="$COMMON_DIR" config --get core.worktree >/dev/null; then
+		REPO_ROOT=$(unset GIT_WORK_TREE; git --git-dir="$COMMON_DIR" rev-parse --show-toplevel) || return 1
+		is_main_checkout "$REPO_ROOT"
+		return $?
+	fi
+
+	if [[ -f ${GIT_DIR-} && ${GIT_DIR##*/} == .git ]]; then
+		top=$(CDPATH='' cd -P -- "${GIT_DIR%/*}" && pwd) || return 1
+	else
+		top=$(checkout_at .) || top=''
+	fi
+	if [[ $git_dir -ef $COMMON_DIR && -n $top ]] && is_main_checkout "$top"; then
+		REPO_ROOT=$top
+	else
+		infer_checkout_root "$top"
+	fi
+}
+
 locate_repo() {
-	local repo
-	# Git prints the bare flag first, then the main checkout's shared directory.
-	repo=$(git rev-parse --is-bare-repository --git-common-dir 2>/dev/null) ||
+	local repo git_dir common
+	# A caller's index must never supply another checkout's tracked files or
+	# become the destination of the reset performed by git worktree add.
+	unset GIT_INDEX_FILE
+	# Resolve caller-relative paths once, before Git changes directories with -C.
+	if [[ -n ${GIT_DIR-} && $GIT_DIR != /* ]]; then GIT_DIR=$(pwd -P)/$GIT_DIR; fi
+	if [[ -n ${GIT_WORK_TREE-} && $GIT_WORK_TREE != /* ]]; then GIT_WORK_TREE=$(pwd -P)/$GIT_WORK_TREE; fi
+	repo=$(git rev-parse --is-bare-repository --git-dir --git-common-dir 2>/dev/null) ||
 		die "not inside a git repository"
 	[[ ${repo%%$'\n'*} == false ]] || die "bare repositories are not supported"
-	COMMON_DIR=${repo#*$'\n'}
-	[[ -n $COMMON_DIR ]] || die "cannot locate the repository"
+	repo=${repo#*$'\n'}
+	git_dir=${repo%%$'\n'*}
+	common=${repo#*$'\n'}
+	[[ -n $common ]] || die "cannot locate the repository"
 	# Match the physical paths printed by Git, even for an absolute GIT_DIR alias.
-	COMMON_DIR=$(CDPATH='' cd -P -- "$COMMON_DIR" && pwd)
-	REPO_ROOT=$(dirname "$COMMON_DIR")
+	COMMON_DIR=$(CDPATH='' cd -P -- "$common" && pwd)
+	[[ -z ${GIT_COMMON_DIR-} ]] || GIT_COMMON_DIR=$COMMON_DIR
 	BASE_DIR=${BASE_DIR%/}
 	[[ $BASE_DIR != /* ]] || die "--dir must be relative to the repo root: $BASE_DIR"
-	WORKTREE_ROOT=$REPO_ROOT/$BASE_DIR
 	WORKTREES=''
+	main_checkout "$git_dir" || die "cannot locate the main checkout; run from the main repository"
+	WORKTREE_ROOT=$REPO_ROOT/$BASE_DIR
 }
 
 # Share a successful read across lookups. The newlines delimit whole records
@@ -424,8 +558,8 @@ missing_worktree() {
 show_single_worktree() {
 	local path=$WORKTREE_ROOT/$1
 	if [[ -d $path ]]; then
-		git --no-pager -C "$path" log --oneline -1 --decorate 2>/dev/null || :
-		git --no-pager -C "$path" status --short 2>/dev/null || :
+		checkout_git "$path" log --oneline -1 --decorate 2>/dev/null || :
+		checkout_git "$path" status --short 2>/dev/null || :
 	else
 		git --no-pager -C "$REPO_ROOT" log --oneline -1 --decorate "$2" 2>/dev/null || :
 		printf '(missing) %s\n' "$BASE_DIR/$1"
@@ -440,7 +574,7 @@ show_worktree_row() {
 
 	# Read locally for the right HEAD decoration, or by SHA for a missing tree.
 	if [[ -d $path ]]; then
-		line=$(git --no-pager -C "$path" log -1 --format="$format" 2>/dev/null) || line=''
+		line=$(checkout_git "$path" log -1 --format="$format" 2>/dev/null) || line=''
 	else
 		line=$(git --no-pager -C "$REPO_ROOT" log -1 --format="$format" "$sha" 2>/dev/null) || line=''
 	fi
@@ -579,7 +713,7 @@ add_worktree() {
 		printf '%s\n' "${cmd[*]}"
 	else
 		mkdir -p "${path%/*}"
-		"${cmd[@]}"
+		"${cmd[@]}" >&2
 	fi
 }
 
@@ -602,24 +736,14 @@ ensure_worktree() {
 	fi
 	(( ! DRY_RUN )) || return 0
 	(( ! DO_EXCLUDE )) || exclude_worktrees
-	head=$(git -C "$path" log -1 --format='%h %s' 2>/dev/null || echo '(no commits)')
-	branch=$(git -C "$path" symbolic-ref --short -q HEAD || echo "detached @ $(git -C "$path" rev-parse --short HEAD)")
+	head=$(checkout_git "$path" log -1 --format='%h %s' 2>/dev/null || echo '(no commits)')
+	branch=$(checkout_git "$path" symbolic-ref --short -q HEAD || echo "detached @ $(checkout_git "$path" rev-parse --short HEAD)")
 	ok "worktree ready: $path"
 	info "  branch: $branch"
 	info "  head:   $head"
 }
 
 # Sessions
-
-# Quote each argument for the Bash or Zsh wrapper to read back after cd.
-shq() {
-	local arg out='' q=\' esc=\'\\\'\'
-	for arg in "$@"; do
-		arg=${arg//$q/$esc}
-		out="$out '$arg'"
-	done
-	printf '%s' "${out# }"
-}
 
 # Only pass --worktree if Claude will reuse this exact directory.
 claude_can_reuse() {
@@ -657,9 +781,16 @@ launch_agent() {
 	info "+ ${cmd[*]}"
 	(( ! DRY_RUN )) || return 0
 
+	# Use the same environment for direct and deferred launches. A main
+	# checkout without a .git entry needs its explicit absolute paths.
+	local -a context=(/usr/bin/env -u GIT_INDEX_FILE -u GIT_DIR -u GIT_COMMON_DIR -u GIT_WORK_TREE)
+	if [[ $cwd == "$REPO_ROOT" && ! -e $cwd/.git ]]; then
+		context+=("GIT_DIR=$COMMON_DIR" "GIT_WORK_TREE=$cwd")
+	fi
+	cmd=("${context[@]}" "${cmd[@]}")
 	if [[ $ACTION == cd ]]; then
 		if [[ ${CWORKTREE_DEFER_LAUNCH-} == 1 ]]; then
-			printf '%s ( cd %s && exec %s )\n' "$LAUNCH_MARKER" "$(shq "$cwd")" "$(shq "${cmd[@]}")"
+			printf '\0%s' "$cwd" "${cmd[@]}"
 			return
 		fi
 		info "run \`eval \"\$($PROG --shell-init)\"\` to have --cd move your shell as well"
@@ -674,7 +805,7 @@ launch_agent() {
 shell_wrapper() {
 	cat <<-'EOF'
 		cworktree() {
-		  local __cw_arg __cw_prev='' __cw_cd=0 __cw_out __cw_last __cw_cmd=''
+		  local __cw_arg __cw_prev='' __cw_cd=0 __cw_out __cw_status
 		  for __cw_arg in "$@"; do
 		    # A required option value or a word in the prompt may look like --cd.
 		    case $__cw_prev in
@@ -691,16 +822,22 @@ shell_wrapper() {
 		    return $?
 		  fi
 
-		  # The executable decides whether there is a session to run after cd.
-		  __cw_out=$(CWORKTREE_DEFER_LAUNCH=1 "$__cworktree_bin" "$@") || return $?
+		  # The executable separates the path, session cwd and argv with NULs.
+		  # The last read stops at EOF with the exit status in __cw_arg.
+		  {
+		    IFS= read -r -d '' __cw_out || return 1
+		    set --
+		    while IFS= read -r -d '' __cw_arg; do set -- "$@" "$__cw_arg"; done
+		  } < <(
+		    __cw_status=0
+		    CWORKTREE_DEFER_LAUNCH=1 "$__cworktree_bin" "$@" || __cw_status=$?
+		    printf '\0%s' "$__cw_status"
+		  )
+		  [[ $__cw_arg == 0 ]] || return "${__cw_arg:-1}"
+		  __cw_out=${__cw_out%$'\n'}
 		  [[ -n $__cw_out ]] || return 1
-		  __cw_last=${__cw_out##*$'\n'}
-		  if [[ $__cw_out == *$'\n'* && $__cw_last == "$__cworktree_launch "* ]]; then
-		    __cw_cmd=${__cw_last#"$__cworktree_launch "}
-		    __cw_out=${__cw_out%$'\n'*}
-		  fi
 		  cd -- "${__cw_out##*$'\n'}" || return $?
-		  [[ -z $__cw_cmd ]] || eval "$__cw_cmd"
+		  (( $# == 0 )) || (cd -- "$1" && shift && exec "$@")
 		}
 	EOF
 }
@@ -790,7 +927,7 @@ shell_init() {
 		self=$(command -v -- "$self" 2>/dev/null || printf '%s' "$self")
 	fi
 	if [[ $self == */* ]]; then self=$(cd "${self%/*}" && pwd)/${self##*/}; fi
-	printf '__cworktree_bin=%s\n__cworktree_launch=%s\n\n' "$(shq "$self")" "$(shq "$LAUNCH_MARKER")"
+	printf '__cworktree_bin=%q\n\n' "$self"
 	shell_wrapper
 	shell_completion "$shell"
 }
