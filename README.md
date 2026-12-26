@@ -276,8 +276,10 @@ cworktree -D a b c -n                  # show what that would do
 ## Tests
 
 Run `bash tests/cli.sh` from the repository root. The suite creates temporary
-Git repositories and uses local stand-ins for Claude Code and Codex. Install
-Zsh to include its shell integration tests.
+Git repositories and uses local stand-ins for Claude Code and Codex.
+
+The list tests use `script` to capture terminal output and count Git queries.
+Install Zsh to include its shell integration tests.
 
 ## License
 

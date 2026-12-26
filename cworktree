@@ -37,8 +37,15 @@ warn() { printf '%s%s: %s%s\n' "$C_YEL" "$PROG" "$*" "$C_OFF" >&2; }
 info() { printf '%s%s%s\n' "$C_DIM" "$*" "$C_OFF" >&2; }
 ok()   { printf '%s%s%s\n' "$C_GRN" "$*" "$C_OFF" >&2; }
 
+# Keep shell startup in Bash instead of forking cat for each generated block.
+emit() {
+	local block
+	IFS= read -r -d '' block || :
+	printf '%s' "$block"
+}
+
 usage() {
-	cat <<EOF
+	emit <<EOF
 Usage: $PROG [options] <new-branch-name> [<base-branch-name>|HEAD]
        $PROG --checkout <attached-branch-name> [options]
        $PROG <name>|.. --cd [-c|-x]
@@ -427,8 +434,40 @@ checkout_git() (
 
 checkout_at() { checkout_git "$1" rev-parse --show-toplevel 2>/dev/null; }
 
+# Walk links one hop at a time. A target can enter a checkout and point
+# back out before either the logical or final path names that checkout.
+resolve_path() {
+	local rest=$2/ part next link
+	RESOLVED=${1%/}
+	VISITED=()
+	while [[ -n $rest ]]; do
+		part=${rest%%/*}
+		rest=${rest#*/}
+		case $part in
+			''|.) continue ;;
+			..) RESOLVED=${RESOLVED%/*}; continue ;;
+		esac
+		next=$RESOLVED/$part
+		if [[ -L $next ]]; then
+			# Let the filesystem reject broken links and cycles.
+			[[ -d $next ]] && link=$(readlink -n "$next" && printf .) || return 1
+			[[ $link != /* ]] || RESOLVED=''
+			rest=${link%.}/$rest
+		else
+			RESOLVED=$next
+			VISITED+=("$next")
+		fi
+	done
+}
+
+resolve_base_dir() {
+	resolve_path "$REPO_ROOT" "$BASE_DIR" || return 1
+	WORKTREE_ROOT=$RESOLVED
+	if [[ $WORKTREE_ROOT == "$REPO_ROOT/"* ]]; then BASE_DIR=${WORKTREE_ROOT#"$REPO_ROOT/"}; fi
+}
+
 infer_checkout_root() {
-	local top=$1 parent
+	local top=$1 parent name
 	# A .git file points back to separate metadata. A directory named .git
 	# alone cannot tell us whether its parent is a checkout or just storage.
 	if [[ -n $top ]] && parent=$(checkout_at "$top/..") &&
@@ -438,24 +477,29 @@ infer_checkout_root() {
 	fi
 	[[ $COMMON_DIR == */.git ]] || return 1
 	REPO_ROOT=${COMMON_DIR%/.git}
+	resolve_base_dir || return 1
 	# A managed worktree identifies its base even in an empty repository.
-	if [[ $top == "$REPO_ROOT/$BASE_DIR/"?* || $top == "$REPO_ROOT/$CLAUDE_BASE_DIR/"?* ]] &&
-		has_record "worktree $top"; then
+	if [[ $WORKTREE_ROOT == "$REPO_ROOT/"* ]] && managed_name "$top" name &&
+		worktree_registered "$name"; then
+		return 0
+	fi
+	if [[ $top == "$REPO_ROOT/$CLAUDE_BASE_DIR/"?* ]] && has_record "worktree $top"; then
 		return 0
 	fi
 	# GIT_DIR may select a repository from outside any checkout.
-	if [[ -z $top && -d $REPO_ROOT/$BASE_DIR ]] && read_worktrees &&
-		[[ $WORKTREES == *$'\n'"worktree $REPO_ROOT/$BASE_DIR/"* ]]; then
+	if [[ -z $top && $WORKTREE_ROOT == "$REPO_ROOT/"* && -d $WORKTREE_ROOT ]] && index_worktrees &&
+		[[ $MANAGED_DIRS != $'\n' ]]; then
 		return 0
 	fi
 	has_tracked_file "$REPO_ROOT"
 }
 
 main_checkout() {
-	local git_dir=$1 top
+	local git_dir=$1 top=$2
 	# Git knows the main checkout directly unless GIT_DIR overrides discovery.
 	if [[ $git_dir -ef $COMMON_DIR && ( -z ${GIT_DIR-} || -n ${GIT_WORK_TREE-} ) ]]; then
-		REPO_ROOT=$(git rev-parse --show-toplevel 2>/dev/null) || return 1
+		[[ -n $top ]] || return 1
+		REPO_ROOT=$top
 		[[ -n ${GIT_WORK_TREE-} && ! -e $REPO_ROOT/.git ]] || is_main_checkout "$REPO_ROOT"
 		return $?
 	fi
@@ -468,7 +512,7 @@ main_checkout() {
 
 	if [[ -f ${GIT_DIR-} && ${GIT_DIR##*/} == .git ]]; then
 		top=$(CDPATH='' cd -P -- "${GIT_DIR%/*}" && pwd) || return 1
-	else
+	elif [[ -n ${GIT_DIR-}${GIT_WORK_TREE-}${GIT_COMMON_DIR-} ]]; then
 		top=$(checkout_at .) || top=''
 	fi
 	if [[ $git_dir -ef $COMMON_DIR && -n $top ]] && is_main_checkout "$top"; then
@@ -479,45 +523,101 @@ main_checkout() {
 }
 
 locate_repo() {
-	local repo git_dir common
+	local repo git_dir common top bare
+	local -a query=(--is-bare-repository --git-dir --git-common-dir --show-toplevel)
 	# A caller's index must never supply another checkout's tracked files or
 	# become the destination of the reset performed by git worktree add.
 	unset GIT_INDEX_FILE
 	# Resolve caller-relative paths once, before Git changes directories with -C.
 	if [[ -n ${GIT_DIR-} && $GIT_DIR != /* ]]; then GIT_DIR=$(pwd -P)/$GIT_DIR; fi
 	if [[ -n ${GIT_WORK_TREE-} && $GIT_WORK_TREE != /* ]]; then GIT_WORK_TREE=$(pwd -P)/$GIT_WORK_TREE; fi
-	repo=$(git rev-parse --is-bare-repository --git-dir --git-common-dir 2>/dev/null) ||
-		die "not inside a git repository"
-	[[ ${repo%%$'\n'*} == false ]] || die "bare repositories are not supported"
-	repo=${repo#*$'\n'}
-	git_dir=${repo%%$'\n'*}
-	common=${repo#*$'\n'}
+	# Verify a requested starting commit in the same Git process. A missing
+	# remote ref can still be fetched after validating the checkout.
+	if [[ $ACTION == create && $MODE != checkout && $PRINT_PATH == 0 ]]; then
+		query+=(--verify --quiet "${START_POINT:-HEAD}^{commit}")
+	fi
+	repo=$(git rev-parse "${query[@]}" 2>/dev/null) ||
+		[[ -n $repo ]] || die "not inside a git repository"
+	{
+		IFS= read -r bare
+		[[ $bare == false ]] || die "bare repositories are not supported"
+		IFS= read -r git_dir
+		IFS= read -r common
+		IFS= read -r top || :
+		IFS= read -r START_COMMIT || :
+	} <<< "$repo"
 	[[ -n $common ]] || die "cannot locate the repository"
 	# Match the physical paths printed by Git, even for an absolute GIT_DIR alias.
 	COMMON_DIR=$(CDPATH='' cd -P -- "$common" && pwd)
 	[[ -z ${GIT_COMMON_DIR-} ]] || GIT_COMMON_DIR=$COMMON_DIR
-	BASE_DIR=${BASE_DIR%/}
 	[[ $BASE_DIR != /* ]] || die "--dir must be relative to the repo root: $BASE_DIR"
-	WORKTREES=''
-	main_checkout "$git_dir" || die "cannot locate the main checkout; run from the main repository"
-	WORKTREE_ROOT=$REPO_ROOT/$BASE_DIR
+	WORKTREES='' WORKTREE_ROOT='' MANAGED_DIRS=''
+	main_checkout "$git_dir" "$top" || die "cannot locate the main checkout; run from the main repository"
+	[[ -n $WORKTREE_ROOT ]] || resolve_base_dir || die "cannot resolve worktree directory: $BASE_DIR"
 }
 
-# Share a successful read across lookups. The newlines delimit whole records
-# so a name never matches a longer path or branch.
+# Git stores one complete checkout path per gitdir file. In the text
+# listing, an embedded newline is indistinguishable from another field.
+index_worktrees() {
+	[[ -z $MANAGED_DIRS ]] || return 0
+	local file path name RESOLVED names=$'\n'
+	local -a VISITED=()
+	MULTILINE_PATHS=()
+	for file in "$COMMON_DIR"/worktrees/*/gitdir; do
+		[[ -f $file ]] || continue
+		# Read through EOF in this shell, including any embedded newlines.
+		{ IFS= read -r -d '' path || :; } <"$file" || return 1
+		path=${path%$'\n'}
+		[[ $path == */.git ]] || continue
+		path=${path%/.git}
+		if [[ $path != /* ]]; then
+			resolve_path "${file%/*}" "$path" || return 1
+			path=$RESOLVED
+		fi
+		if [[ $path == *$'\n'* ]]; then
+			MULTILINE_PATHS+=("$path")
+		elif managed_name "$path" name; then
+			names+=$name$'\n'
+		fi
+	done
+	MANAGED_DIRS=$names
+}
+
+# Only branch and commit lookups need Git's full listing. Remove literal
+# multiline path fields before reading its remaining line-based metadata.
 read_worktrees() {
 	[[ -z $WORKTREES ]] || return 0
-	local records
+	local records path field
+	index_worktrees || return 1
 	records=$(git -C "$REPO_ROOT" worktree list --porcelain) || return
 	WORKTREES=$'\n'$records$'\n'
+	for path in ${MULTILINE_PATHS[@]+"${MULTILINE_PATHS[@]}"}; do
+		field=$'\nworktree '$path$'\n'
+		WORKTREES=${WORKTREES//"$field"/$'\n'}
+	done
 }
 
 has_record() {
 	read_worktrees && [[ $WORKTREES == *$'\n'"$1"$'\n'* ]]
 }
 
-worktree_registered() { has_record "worktree $WORKTREE_ROOT/$1"; }
+worktree_registered() {
+	index_worktrees || die "cannot read registered worktree paths"
+	[[ $MANAGED_DIRS == *$'\n'"$1"$'\n'* ]]
+}
+
 branch_in_use() { has_record "branch refs/heads/$1"; }
+
+managed_name() {
+	local parent=$WORKTREE_ROOT
+	if [[ $1 != "$parent/"?* ]]; then
+		# A differently spelled base may also contain a nested worktree.
+		parent=${1%/*}
+		while [[ $parent == /* && ! $parent -ef $WORKTREE_ROOT ]]; do parent=${parent%/*}; done
+		[[ $parent == /* ]] || return 1
+	fi
+	printf -v "$2" '%s' "${1#"$parent/"}"
+}
 
 # Write the relative directory into $2 without losing the registry in a subshell.
 resolve_dir() {
@@ -528,27 +628,37 @@ resolve_dir() {
 	printf -v "$2" '%s' "$relative"
 }
 
-# Names for scripts and completion, or name/HEAD pairs for the terminal.
-worktree_entries() {
-	local key value name=''
+worktree_names() {
+	index_worktrees || return 1
+	printf '%s' "${MANAGED_DIRS#$'\n'}" | LC_ALL=C sort
+}
+
+worktree_heads() {
+	local line name='' sha='' ref main_sha='' main_ref=''
 	read_worktrees || return
-	while read -r key value; do
-		case $key in
-			worktree)
+	while IFS= read -r line; do
+		case $line in
+			'worktree '*)
 				name=''
-				[[ $value == "$WORKTREE_ROOT/"?* ]] || continue
-				name=${value#"$WORKTREE_ROOT/"}
-				[[ $1 != names ]] || printf '%s\n' "$name" ;;
-			HEAD)
-				[[ $1 == heads && -n $name ]] || continue
-				printf '%s\t%s\n' "$name" "$value" ;;
+				managed_name "${line#worktree }" name || continue ;;
+			'HEAD '*) sha=${line#HEAD } ;;
+			'branch '*|detached)
+				ref=${line#branch }
+				if [[ -z $main_sha ]]; then main_sha=$sha; main_ref=$ref; fi
+				[[ -n $name ]] || continue
+				# A missing checkout uses the main checkout's HEAD decoration.
+				if [[ ! -d $WORKTREE_ROOT/$name ]]; then
+					if [[ $sha == "$main_sha" ]]; then ref=$main_ref; else ref=missing; fi
+				fi
+				printf '%s\t%s\t%s\n' "$name" "$sha" "$ref" ;;
+			*) name='' ;;
 		esac
 	done <<< "$WORKTREES" | LC_ALL=C sort
 }
 
 missing_worktree() {
 	local names
-	names=$(worktree_entries names)
+	names=$(worktree_names)
 	[[ -z $names ]] || info "known worktrees: ${names//$'\n'/ }"
 	die "no such worktree: $1 (under $BASE_DIR/)"
 }
@@ -566,55 +676,160 @@ show_single_worktree() {
 	fi
 }
 
-show_worktree_row() {
-	local name=$1 sha=$2 width=$3 cols=$4 path=$WORKTREE_ROOT/$1
-	local line short rest deco subject room
-	local dim=$'\033[2m' yel=$'\033[33m' cya=$'\033[36m' off=$'\033[0m'
-	local format='%h%x09%d%x09%s'
+log_settings() {
+	checkout_git "$@" config --get-regexp '^(log\.(decorate|excludedecoration)$|includeif\.|extensions\.worktreeconfig$)' || :
+}
 
-	# Read locally for the right HEAD decoration, or by SHA for a missing tree.
-	if [[ -d $path ]]; then
-		line=$(checkout_git "$path" log -1 --format="$format" 2>/dev/null) || line=''
-	else
-		line=$(git --no-pager -C "$REPO_ROOT" log -1 --format="$format" "$sha" 2>/dev/null) || line=''
-	fi
-	if [[ -z $line ]]; then
-		printf '%s\n' "$name"
-		return
-	fi
-	short=${line%%$'\t'*}
-	rest=${line#*$'\t'}
-	deco=${rest%%$'\t'*}
-	subject=${rest#*$'\t'}
-
-	# Keep the hash and refs intact, and at least 20 columns for the subject.
-	room=$((cols - width - ${#short} - ${#deco} - 3))
-	(( room >= 20 )) || room=20
-	(( ${#subject} <= room )) || subject=${subject:0:$((room - 3))}...
-	[[ -z $subject ]] || subject=" $dim$subject$off"
-	printf '%-*s  %s%s%s%s%s%s%s\n' "$width" "$name" "$yel" "$short" "$off" "$cya" "$deco" "$off" "$subject"
+# Batch only rows that share settings. A literal branch prefix can rule
+# out an onbranch include. Let Git evaluate all remaining conditions.
+has_custom_log() {
+	local path=$1 ref=$2 gitdir prefix
+	shift 2
+	for prefix in "$@"; do
+		[[ $ref != "$prefix"* ]] || return 0
+	done
+	[[ -f $path/.git ]] && IFS= read -r gitdir <"$path/.git" || return 1
+	gitdir=${gitdir#gitdir: }
+	[[ $gitdir == /* ]] || gitdir=$path/$gitdir
+	[[ -s $gitdir/config.worktree ]]
 }
 
 list_worktrees() {
-	local heads name sha width=0 cols=${COLUMNS:-}
+	local heads name sha refs cols=${COLUMNS:-} width=0 ids='' rows=''
+	local path settings line key pattern root='' conditional=0
+	local -a prefixes=()
 	if [[ ! -t 1 ]]; then
-		worktree_entries names
+		worktree_names
 		return
 	fi
-	heads=$(worktree_entries heads)
+	heads=$(worktree_heads)
 	[[ -n $heads ]] || return 0
 	if [[ $heads != *$'\n'* ]]; then
-		show_single_worktree "${heads%%$'\t'*}" "${heads#*$'\t'}"
+		IFS=$'\t' read -r name sha _ <<< "$heads"
+		show_single_worktree "$name" "$sha"
 		return
 	fi
-	while IFS=$'\t' read -r name sha; do
+	settings=$(log_settings "$REPO_ROOT" --git-dir="$COMMON_DIR")
+	while read -r key _; do
+		case $key in
+			includeif.onbranch:*.path)
+				pattern=${key#includeif.onbranch:}
+				pattern=${pattern%.path}
+				prefixes+=("refs/heads/${pattern%%[\*\?\[\\]*}") ;;
+			includeif.*) prefixes+=("") ;;
+		esac
+	done <<< "$settings"
+	[[ ${#prefixes[@]} -eq 0 && ! -s $COMMON_DIR/config.worktree ]] || conditional=1
+	while IFS=$'\t' read -r name sha refs; do
 		(( ${#name} <= width )) || width=${#name}
+		path=$WORKTREE_ROOT/$name
+		if (( conditional )) && [[ ! -d $path ]]; then
+			line=$(checkout_git "$REPO_ROOT" --git-dir="$COMMON_DIR" log -1 --format='%h%x09%D%x09%s' "$sha" 2>/dev/null) || line=''
+		elif [[ $conditional == 1 || $settings == *extensions.worktreeconfig* ]] &&
+			has_custom_log "$path" "$refs" ${prefixes[@]+"${prefixes[@]}"}; then
+			line=$(checkout_git "$path" log -1 --format='%h%x09%D%x09%s' 2>/dev/null) || line=''
+		else
+			if (( conditional )) && [[ -z $root ]]; then root=$path; fi
+			ids+=$sha$'\n'
+			rows+=$name$'\t'$sha$'\t'$refs$'\n'
+			continue
+		fi
+		rows+=$name$'\t-\t'$line$'\n'
 	done <<< "$heads"
 	[[ -n $cols ]] || cols=$(tput cols 2>/dev/null) || cols=''
 	case $cols in ''|*[!0-9]*) cols=80 ;; esac
-	while IFS=$'\t' read -r name sha; do
-		show_worktree_row "$name" "$sha" "$width" "$cols"
-	done <<< "$heads"
+	worktree_rows "$rows" "$ids" "$settings" "$width" "$cols" "$root"
+}
+
+worktree_rows() {
+	local rows=$1 ids=$2 settings=$3 width=$4 cols=$5 root=$6
+	local commits='' key value mode=short hide_head=0 sample=é
+	local -a query=(checkout_git "$REPO_ROOT" --git-dir="$COMMON_DIR")
+	if [[ -n $ids ]]; then
+		if [[ -n $root ]]; then
+			query=(checkout_git "$root")
+			settings=$(log_settings "$root")
+		fi
+		while read -r key value; do
+			case $key in
+				log.decorate) mode=$value ;;
+				log.excludedecoration) [[ $value != HEAD ]] || hide_head=1 ;;
+			esac
+		done <<< "$settings"
+		# Match full names before shortening. A branch can be named refs/heads/x.
+		commits=$("${query[@]}" log --decorate=full \
+			--no-walk=unsorted --ignore-missing --stdin --format='%H%x09%h%x09%D%x09%s' \
+			<<< "$ids" 2>/dev/null) || commits=''
+	fi
+	# Git moves the current branch to the front. Put it back in reverse
+	# ref order once per commit, then promote each worktree's own branch.
+	LC_ALL=C awk -F '\t' -v mode="$mode" -v hide_head="$hide_head" \
+		-v width="$width" -v cols="$cols" -v utf8="$(( ${#sample} == 1 ))" '
+		function index_refs(id, text,    refs, n, i, head, label, list) {
+			# At a shallow boundary Git places grafted before HEAD.
+			if (sub(/^grafted(, |$)/, "", text)) grafted[id] = 1
+			sub(/^HEAD(, |$)/, "", text)
+			n = split(text, refs, ", ")
+			if (sub(/^HEAD -> /, "", refs[1])) {
+				head = refs[1]
+				for (i = 1; i < n && refs[i+1] > head; i++) refs[i] = refs[i+1]
+				refs[i] = head
+			}
+			for (i = 1; i <= n; i++) {
+				label = refs[i]
+				if (mode != "full") {
+					sub(/^refs\/(heads|remotes)\//, "", label)
+					sub(/^tag: refs\/tags\//, "tag: ", label)
+				}
+				position[id, refs[i]] = length(list) + 1
+				labels[refs[i]] = label
+				list = list ", " label
+			}
+			decorations[id] = list
+		}
+		function decorate(id, ref,    list, pos, label) {
+			list = decorations[id]
+			if (hide_head || ref == "missing") return substr(list, 3)
+			pos = position[id, ref]
+			if (!pos) return "HEAD" list
+			label = labels[ref]
+			return "HEAD -> " label substr(list, 1, pos-1) substr(list, pos+length(label)+2)
+		}
+		# Keep the same character counts as the shell in UTF-8 and byte locales.
+		function size(s) {
+			if (utf8) gsub(/[\200-\277]/, "", s)
+			return length(s)
+		}
+		function display(name, hash, deco, title,    room, i) {
+			if (hash == "") { print name; return }
+			if (deco != "") deco = " (" deco ")"
+			room = cols - width - length(hash) - size(deco) - 3
+			if (room < 20) room = 20
+			if (size(title) > room) {
+				room -= 3
+				if (utf8)
+					for (i = 2; i <= room + 1; i++)
+						if (substr(title, i, 1) ~ /[\200-\277]/) room++
+				title = substr(title, 1, room) "..."
+			}
+			if (title != "") title = " \033[2m" title "\033[0m"
+			printf "%-*s  \033[33m%s\033[0m\033[36m%s\033[0m%s\n", width, name, hash, deco, title
+		}
+		!NF { rows = 1; next }
+		!rows {
+			short[$1] = $2
+			subject[$1] = substr($0, length($1 $2 $3) + 4)
+			index_refs($1, $3)
+			next
+		}
+		$2 == "-" { display($1, $3, $4, substr($0, length($1 $2 $3 $4) + 5)); next }
+		!($2 in short) { print $1; next }
+		{
+			deco = decorate($2, $3)
+			if ($2 in grafted) deco = "grafted" (deco == "" ? "" : ", " deco)
+			display($1, short[$2], deco, subject[$2])
+		}
+	' <<< "$commits"$'\n\n'"$rows"
 }
 
 # Cleanup
@@ -627,7 +842,7 @@ prune_worktrees() {
 }
 
 delete_worktrees() {
-	local name dir seen path failed=0
+	local name dir seen=$'\n' path ancestor failed=0
 	local -a dirs=() cmd=(git -C "$REPO_ROOT" worktree remove)
 	if (( ${#DEL_TARGETS[@]} == 0 )); then
 		prune_worktrees
@@ -635,14 +850,16 @@ delete_worktrees() {
 	fi
 
 	# Resolve and validate the whole batch before removing the first directory.
+	resolve_path '' "$PWD" && [[ ${RESOLVED:-/} -ef . ]] || die "cannot resolve current directory: $PWD"
 	for name in "${DEL_TARGETS[@]}"; do
 		resolve_dir "$name" dir
 		worktree_registered "$dir" || missing_worktree "$name"
-		[[ $PWD/ != "$WORKTREE_ROOT/$dir/"* ]] ||
-			die "you are inside $name; cd out of it first (e.g. \`$PROG --cd ..\`)"
-		for seen in ${dirs[@]+"${dirs[@]}"}; do
-			[[ $seen != "$dir" ]] || continue 2
+		[[ $seen != *$'\n'"$dir"$'\n'* ]] || continue
+		for ancestor in ${VISITED[@]+"${VISITED[@]}"}; do
+			[[ ! $ancestor -ef $WORKTREE_ROOT/$dir ]] ||
+				die "you are inside $name; cd out of it first (e.g. \`$PROG --cd ..\`)"
 		done
+		seen+=$dir$'\n'
 		dirs+=("$dir")
 	done
 
@@ -672,12 +889,21 @@ is_commit() { git rev-parse --verify --quiet "$1^{commit}" >/dev/null 2>&1; }
 
 resolve_start_point() {
 	local start=$1 remote=${1%%/*}
-	is_commit "$start" && return 0
+	# Creation already checked the start point during repository discovery.
+	# --cd only needs a start point if it must create a missing checkout.
+	if [[ $ACTION == create ]]; then
+		[[ -z $START_COMMIT ]] || return 0
+	elif is_commit "$start"; then
+		return 0
+	fi
 	if (( DO_FETCH )) && [[ $remote != "$start" ]] && git remote | grep -Fx -- "$remote" >/dev/null; then
 		info "start point '$start' unknown, fetching from $remote..."
-		(( DRY_RUN )) || git fetch --quiet "$remote" "${start#*/}" || :
+		if (( ! DRY_RUN )); then
+			git fetch --quiet "$remote" "${start#*/}" || :
+			is_commit "$start" && return 0
+		fi
 	fi
-	is_commit "$start" || die "cannot resolve start point: $start"
+	die "cannot resolve start point: $start"
 }
 
 require_free_branch() {
@@ -687,7 +913,7 @@ require_free_branch() {
 }
 
 add_worktree() {
-	local path=$1 start=$2
+	local path=$1 start=$2 refs
 	local -a cmd=(git -C "$REPO_ROOT" worktree add)
 	(( ! FORCE )) || cmd+=(--force)
 	case $MODE in
@@ -699,13 +925,16 @@ add_worktree() {
 			cmd+=("$path" "$NAME") ;;
 		new)
 			git check-ref-format --branch "$NAME" >/dev/null 2>&1 || die "invalid branch name: $NAME"
-			if (( ! RESET_BRANCH )) && git show-ref --verify --quiet "refs/heads/$NAME"; then
+			# for-each-ref also matches descendants. Compare whole ref names.
+			refs=$(git for-each-ref --format='%(refname)' "refs/heads/$NAME" "refs/remotes/$start")
+			refs=$'\n'$refs$'\n'
+			if (( ! RESET_BRANCH )) && [[ $refs == *$'\n'"refs/heads/$NAME"$'\n'* ]]; then
 				require_free_branch "$NAME" "--force or -B to reset"
 				warn "branch '$NAME' already exists; checking it out (base branch '$start' ignored, use -B to reset it)"
 				cmd+=("$path" "$NAME")
 			else
 				if (( RESET_BRANCH )); then cmd+=(-B "$NAME"); else cmd+=(-b "$NAME"); fi
-				if git show-ref --verify --quiet "refs/remotes/$start"; then cmd+=(--track); fi
+				if [[ $refs == *$'\n'"refs/remotes/$start"$'\n'* ]]; then cmd+=(--track); fi
 				cmd+=("$path" "$start")
 			fi ;;
 	esac
@@ -718,6 +947,7 @@ add_worktree() {
 }
 
 exclude_worktrees() {
+	[[ $WORKTREE_ROOT == "$REPO_ROOT/"* ]] || return 0
 	git -C "$REPO_ROOT" check-ignore -q "$BASE_DIR/" 2>/dev/null && return 0
 	mkdir -p "$COMMON_DIR/info"
 	printf '/%s/\n' "$BASE_DIR" >>"$COMMON_DIR/info/exclude"
@@ -737,7 +967,7 @@ ensure_worktree() {
 	(( ! DRY_RUN )) || return 0
 	(( ! DO_EXCLUDE )) || exclude_worktrees
 	head=$(checkout_git "$path" log -1 --format='%h %s' 2>/dev/null || echo '(no commits)')
-	branch=$(checkout_git "$path" symbolic-ref --short -q HEAD || echo "detached @ $(checkout_git "$path" rev-parse --short HEAD)")
+	branch=$(checkout_git "$path" symbolic-ref --short -q HEAD) || branch="detached @ ${head%% *}"
 	ok "worktree ready: $path"
 	info "  branch: $branch"
 	info "  head:   $head"
@@ -748,7 +978,7 @@ ensure_worktree() {
 # Only pass --worktree if Claude will reuse this exact directory.
 claude_can_reuse() {
 	local dir=$1
-	if [[ $BASE_DIR != "$CLAUDE_BASE_DIR" ]]; then
+	if [[ $BASE_DIR != "$CLAUDE_BASE_DIR" && ! $WORKTREE_ROOT -ef $REPO_ROOT/$CLAUDE_BASE_DIR ]]; then
 		warn "base dir is not $CLAUDE_BASE_DIR; starting claude inside the worktree instead of with --worktree"
 	elif [[ $dir == */* ]]; then
 		warn "$dir is nested under $BASE_DIR/, where claude --worktree cannot see it; starting claude inside the worktree instead"
@@ -803,7 +1033,7 @@ launch_agent() {
 # Shell integration
 
 shell_wrapper() {
-	cat <<-'EOF'
+	emit <<-'EOF'
 		cworktree() {
 		  local __cw_arg __cw_prev='' __cw_cd=0 __cw_out __cw_status
 		  for __cw_arg in "$@"; do
@@ -844,7 +1074,7 @@ shell_wrapper() {
 
 # Both shells use the same option precedence and candidate sources.
 shell_completion() {
-	cat <<-'EOF'
+	emit <<-'EOF'
 
 		__cworktree_complete() {
 		  local cur=$1 prev=$2 prefix='' word deleting=0 candidates
@@ -880,7 +1110,7 @@ shell_completion() {
 		}
 	EOF
 	if [[ $1 == zsh ]]; then
-		cat <<-'EOF'
+		emit <<-'EOF'
 
 			__cworktree_directories() { _files -/; }
 			__cworktree_reply() {
@@ -896,7 +1126,7 @@ shell_completion() {
 			(( $+functions[compdef] )) && compdef _cworktree cworktree
 		EOF
 	else
-		cat <<-'EOF'
+		emit <<-'EOF'
 
 			__cworktree_directories() { __cworktree_reply "$1" '' "$(compgen -d -- "$1")"; }
 			__cworktree_reply() {

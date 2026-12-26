@@ -8,11 +8,9 @@ script=$(cd "$(dirname "$0")/.." && pwd)/cworktree
 tmp=$(mktemp -d "${TMPDIR:-/tmp}/cworktree-test.XXXXXXXX")
 trap 'rm -rf -- "$tmp"' EXIT
 tmp=$(cd "$tmp" && pwd -P)
-export HOME="$tmp/home" GIT_CONFIG_NOSYSTEM=1 LC_ALL=C
-export GIT_CONFIG_GLOBAL=/dev/null XDG_CONFIG_HOME="$HOME/.config"
+export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null LC_ALL=C
 export GIT_AUTHOR_NAME=Tester GIT_COMMITTER_NAME=Tester
 export GIT_AUTHOR_EMAIL=test@example.org GIT_COMMITTER_EMAIL=test@example.org
-mkdir -p "$HOME"
 
 fail() { printf 'FAIL %s — %s\n' "$scenario" "$*" >&2; exit 1; }
 equal() { [[ $1 == "$2" ]] || fail "expected <$1>, got <$2>"; }
@@ -80,6 +78,194 @@ $base/feat+a" "$out"
 	equal $'beta\nfeat+a' "$out"
 	reject 'you are inside' -D beta feat/a
 	[[ -d $base/beta ]] || fail 'partial deletion during validation'
+}
+
+relative_base() {
+	run 0 -d ./topic-tree task/one
+	equal "$repo/topic-tree/task+one" "$out"
+	run 0 -d ./topic-tree --list
+	equal task+one "$out"
+	git check-ignore -q topic-tree/ || fail 'exclude does not match the base'
+	CWORKTREE_DIR=./topic-tree// run 0 -D task/one -n
+	[[ $err == *"remove $repo/topic-tree/task+one"* ]] || fail 'wrong removal path'
+	run 0 -d topic-tree/. --cd task/one
+	equal "$repo/topic-tree/task+one" "$out"
+	ln -s topic-tree linked
+	run 0 -d linked --list
+	equal task+one "$out"
+	run 0 -d linked/../topic-tree -p task/one
+	equal "$repo/topic-tree/task+one" "$out"
+	cd "$repo/linked/task+one"
+	run 0 -d linked --cd ..
+	equal "$repo" "$out"
+	cd "$repo"
+	run 0 -d ./topic-tree -D task/one
+	[[ ! -d $repo/topic-tree/task+one ]] || fail 'worktree was not removed'
+}
+
+inside_symlink() {
+	run 0 keep
+	run 0 current
+	mkdir "$base/current/subdir"
+	ln -s "$base/current/subdir" "$repo/alias"
+	cd "$repo/alias"
+	reject 'you are inside' -D keep current
+	[[ -d $base/keep && -d $base/current ]] || fail 'deleted through a symlink'
+	ln -s "$repo" "$base/current/back"
+	cd "$base/current/back"
+	reject 'you are inside' -D current -n
+	ln -s "$repo" "$base/current/subdir/back"
+	echo '/subdir/' >>"$repo/.git/info/exclude"
+	echo '/back' >>"$repo/.git/info/exclude"
+	cd -L "$repo/alias/back"
+	reject 'you are inside' -D keep current -n
+	reject 'you are inside' -D keep current
+	[[ -d $PWD && -d $base/keep ]] || fail 'deleted through a nested link'
+}
+
+linked_deletion() {
+	local entry
+	mkdir .claude storage
+	ln -s ../storage .claude/worktrees
+	run 0 keep
+	git -c worktree.useRelativePaths=true worktree add -q -b current storage/current HEAD
+	run 0 --list
+	equal $'current\nkeep' "$out"
+	ln -s "$repo" "$base/current/back"
+	echo /back >>.git/info/exclude
+	cd -L "$base/current/back"
+	reject 'you are inside' -D keep current -n
+	reject 'you are inside' -D keep current
+	[[ -d $PWD && -d $base/keep && -d $base/current ]] || fail 'removed a logical ancestor'
+	cd "$repo"
+	ln -s storage/current/back here
+	mkdir aliases
+	ln -s ../here aliases/via
+	ln -s "$repo/aliases/via" outer
+	for entry in here aliases/via outer; do
+		cd -L "$repo/$entry"
+		reject 'you are inside' -n -D keep current
+		reject 'you are inside' -D keep current
+		[[ -d $PWD && -d $base/keep && -d $base/current ]] || fail "broke link $entry"
+	done
+	if [[ -d $repo/storage/CURRENT ]]; then
+		cd -L "$repo/storage/CURRENT"
+		reject 'you are inside' -D keep current -n
+		reject 'you are inside' -D keep current
+		[[ -d $PWD && -d $base/keep && -d $base/current ]] || fail 'case alias lost a worktree'
+	fi
+}
+
+base_spelling() {
+	mkdir storage
+	[[ -d STORAGE ]] || return 0
+	run 0 -d STORAGE correct
+	run 0 -d storage --list
+	equal correct "$out"
+	run 0 -d storage correct -n
+	[[ $err == *'already exists'* ]] || fail 'case alias missed an existing worktree'
+	cd STORAGE/CORRECT
+	reject 'you are inside' -d storage -D correct
+	cd "$repo"
+	run 0 -d storage -D correct
+	[[ ! -e storage/correct ]] || fail 'alias left the worktree behind'
+	git worktree add -q -b old/topic STORAGE/old/topic HEAD
+	run 0 -d storage --list
+	equal old/topic "$out"
+	cd STORAGE/old/topic
+	run 0 -d storage --cd ..
+	equal "$repo" "$out"
+	reject 'you are inside' -d storage -D old/topic
+}
+
+linked_base() {
+	mock_agents
+	mkdir .claude storage
+	ln -s ../storage .claude/worktrees
+	run 0 feat/a -c
+	equal "$repo/storage/feat+a" "$out"
+	equal "<claude><$repo><--worktree><feat/a><--name><feat/a>" "$(<"$HOME/launch")"
+	cd "$base/feat+a"
+	run 0 --list
+	equal feat+a "$out"
+	cd "$repo"
+	run 0 -D feat/a
+}
+
+check_terminal_rows() {
+	local queries=$1 name line listing
+	: >"$HOME/queries"
+	# Force the terminal path on both BSD and util-linux script.
+	export COLUMNS=20 CLI="$script" LC_ALL=C.UTF-8
+	if [[ $OSTYPE == darwin* ]]; then
+		listing=$(script -q /dev/null "$script" --list </dev/null)
+	else
+		# The child shell expands CLI after script allocates the terminal.
+		# shellcheck disable=SC2016
+		listing=$(SHELL=/bin/sh script -qec '"$CLI" --list' /dev/null </dev/null)
+	fi
+	for name in task+a task+ab detached distinct feature refs+heads+feature; do
+		line=$(grep -F -m1 "$name " <<< "$listing")
+		[[ $line == *"$("$REAL_GIT" -C "$base/$name" log -1 --format='%d')"* ]] ||
+			fail "wrong decoration for $name in $line"
+	done
+	[[ $listing == *missing* && $listing == *'other subject 树苗🌱...'* ]] || fail "incomplete list: $listing"
+	equal "$queries" "$(grep -cx log "$HOME/queries")"
+}
+
+terminal_list() {
+	git tag shared
+	git update-ref refs/notes/special HEAD
+	git worktree add -q -b task/a "$base/task+a" HEAD
+	git worktree add -q -b task/ab "$base/task+ab" HEAD
+	git worktree add -q -b feature "$base/feature" HEAD
+	git -c core.warnAmbiguousRefs=false worktree add -q -b refs/heads/feature "$base/refs+heads+feature" HEAD
+	git worktree add -q --detach "$base/detached" HEAD
+	git worktree add -q -b distinct "$base/distinct" HEAD
+	git -C "$base/distinct" commit -q --allow-empty -m 'other subject 树苗🌱123456789'
+	git worktree add -q --detach "$base/missing" HEAD
+	mv "$base/missing" "$repo/gone"
+
+	mkdir bin
+	REAL_GIT=$(command -v git)
+	export REAL_GIT
+	cat >bin/git <<'GIT'
+#!/bin/sh
+printf '%s\n' "$@" >>"$HOME/queries"
+exec "$REAL_GIT" "$@"
+GIT
+	chmod +x bin/git
+	export PATH="$repo/bin:$PATH"
+	run 0 --list
+	equal $'detached\ndistinct\nfeature\nmissing\nrefs+heads+feature\ntask+a\ntask+ab' "$out"
+	if grep -qx log "$HOME/queries"; then fail 'piped list read commit messages'; fi
+	check_terminal_rows 1
+	git config log.decorate full
+	check_terminal_rows 1
+	git config log.excludeDecoration HEAD
+	check_terminal_rows 1
+	git config --unset log.excludeDecoration
+	git config extensions.worktreeConfig true
+	git -C "$base/task+a" config --worktree log.excludeDecoration HEAD
+	git -C "$base/task+a" config --worktree log.decorate short
+	check_terminal_rows 2
+	git -C "$base/task+a" config --worktree log.excludeDecoration refs/heads/feature
+	check_terminal_rows 2
+	git config -f "$HOME/branch.cfg" log.decorate short
+	git config -f "$HOME/branch.cfg" log.excludeDecoration HEAD
+	git config 'includeIf.onbranch:feature.path' "$HOME/branch.cfg"
+	check_terminal_rows 4
+}
+
+shallow_terminal_list() {
+	git commit -q --allow-empty -m boundary
+	git clone -q --no-local --depth 1 "$repo" "$tmp/shallow"
+	repo=$tmp/shallow
+	base=$repo/.claude/worktrees
+	cd "$repo"
+	equal true "$(git rev-parse --is-shallow-repository)"
+	git branch grafted
+	terminal_list
 }
 
 git_dir_aliases() {
@@ -321,6 +507,32 @@ deletion() {
 	run 0 --delete
 	run 0 -l
 	equal "" "$out"
+	run 0 keep
+	git worktree add -q --detach "$base/trailing " HEAD
+	reject 'no such worktree' -D keep trailing
+	[[ -d $base/keep ]] || fail 'a partial path validated a deletion batch'
+}
+
+multiline_registration() {
+	local entry prefix
+	run 0 keep
+	for entry in $'fold\nHEAD detail' $'split\nname' $'extra\nbranch refs/heads/topic'; do
+		git worktree add -q --detach "$base/$entry" HEAD
+		prefix=${entry%%$'\n'*}
+		reject 'no such worktree' -D "$prefix" -n
+		reject 'no such worktree' -D "$prefix"
+		reject 'no such worktree' -n -D keep "$prefix"
+		reject 'no such worktree' -D keep "$prefix"
+		[[ -d $base/keep && -d $base/$entry ]] || fail 'a multiline path validated a deletion batch'
+		run 0 --list
+		equal keep "$out"
+	done
+	run 0 -D keep
+	run 0 --list
+	equal "" "$out"
+	git branch topic
+	run 0 --checkout topic
+	equal "$base/topic" "$out"
 }
 
 mock_agents() {
@@ -567,10 +779,15 @@ status=0
 set +e
 for scenario in arguments navigation git_dir_aliases separate_git_dir explicit_git_file \
 	external_checkout external_separate_git_dir sibling_worktree configured_checkout \
-	branches remote_branch deletion index_ownership external_index explicit_agent_root \
+	relative_base inside_symlink linked_base linked_deletion base_spelling terminal_list \
+	shallow_terminal_list branches remote_branch deletion multiline_registration \
+	index_ownership external_index explicit_agent_root \
 	sessions agent_quoting unsafe_args agent_checkout shell_sessions completion; do
 	(
 		set -e
+		export HOME="$tmp/$scenario.home"
+		export XDG_CONFIG_HOME="$HOME/.config"
+		mkdir -p "$HOME"
 		repo="$tmp/$scenario repo"
 		base=$repo/.claude/worktrees
 		git init -q "$repo"
